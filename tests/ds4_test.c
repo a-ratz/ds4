@@ -588,6 +588,7 @@ static void test_session_snapshot_roundtrip(void) {
     int reference_counts[GLM_MTP_SNAPSHOT_CYCLES] = {0};
     int reference_total = 0;
     const bool test_glm_mtp = test_env_bool("DS4_TEST_GLM_MTP");
+    const bool test_m5_mtp = test_glm_mtp && ds4_engine_is_mistral5(engine);
 #ifdef DS4_ROCM_BUILD
     const float continued_logit_tolerance =
         ds4_engine_is_glm53(engine) ? 1e-5f : 1e-6f;
@@ -650,12 +651,15 @@ static void test_session_snapshot_roundtrip(void) {
     if (test_glm_mtp) {
         for (int cycle = 0; cycle < GLM_MTP_SNAPSHOT_CYCLES; cycle++) {
             const int first = ds4_session_argmax(reference);
+            /* A restored Mistral 5 predictor needs one token to rebuild its
+             * history. Match that first step on the reference only. */
+            const int limit = test_m5_mtp && cycle == 0 ? 1 : 2;
             const int n = ds4_session_eval_speculative_argmax(
-                    reference, first, 2, -1,
+                    reference, first, limit, -1,
                     reference_accepted + reference_total, 2,
                     err, sizeof(err));
-            TEST_ASSERT(n > 0 && n <= 2);
-            if (n <= 0 || n > 2) goto cleanup;
+            TEST_ASSERT(n > 0 && n <= limit);
+            if (n <= 0 || n > limit) goto cleanup;
             reference_counts[cycle] = n;
             reference_total += n;
         }
@@ -663,7 +667,9 @@ static void test_session_snapshot_roundtrip(void) {
         TEST_ASSERT(ds4_session_eval(reference, before[0].id,
                                      err, sizeof(err)) == 0);
     }
+    const int winner = test_m5_mtp ? ds4_session_argmax(reference) : -1;
     TEST_ASSERT(ds4_session_top_logprobs(reference, reference_after, 8) == 8);
+    if (test_m5_mtp) TEST_ASSERT(reference_after[0].id == winner);
     ds4_session_free(reference);
     reference = NULL;
 
@@ -731,6 +737,7 @@ static void test_session_snapshot_roundtrip(void) {
         TEST_ASSERT(ds4_session_eval(restored, before[0].id,
                                      err, sizeof(err)) == 0);
     }
+    if (test_m5_mtp) TEST_ASSERT(ds4_session_argmax(restored) == winner);
     TEST_ASSERT(ds4_session_top_logprobs(restored, restored_after, 8) == 8);
     for (int i = 0; i < 8; i++) {
         if (restored_after[i].id != reference_after[i].id ||

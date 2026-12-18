@@ -67984,16 +67984,29 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows) {
     return total;
 }
 
-#ifdef DS4_HAS_MISTRAL5_GPU
-/* Greedy decode reads back only the ID. Verification retains the committed rows. */
+/* Greedy decode reads back only the ID. The committed logits are in row 0
+ * after a single token or rejection, row 1 after accepting a draft. */
 static bool mistral5_read_greedy_logits(ds4_session *s) {
+#ifdef DS4_HAS_MISTRAL5_GPU
     if (!s->m5_argmax_valid) return true;
     ds4_m5_gpu_graph *g = &s->m5_graph;
     const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
     const uint32_t row = g->mtp_h_rows ? g->mtp_h_rows - 1u : 0u;
-    return ds4_gpu_tensor_read(g->logits, row * bytes, s->logits, bytes);
-}
+    if (!ds4_gpu_tensor_read(g->logits, row * bytes, s->logits, bytes)) return false;
+    s->m5_argmax_valid = false;
+#else
+    (void)s;
 #endif
+    return true;
+}
+
+/* For readers that return a token: callers pass the result to eval without a
+ * range check, and -1 has so far meant an invalid checkpoint. Keep that. */
+static bool mistral5_read_greedy_logits_or_invalidate(ds4_session *s) {
+    if (mistral5_read_greedy_logits(s)) return true;
+    s->checkpoint_valid = false;
+    return false;
+}
 
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (ds4_session_has_vision_state(s)) {
@@ -85792,6 +85805,8 @@ int ds4_session_argmax(ds4_session *s) {
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (s->m5_argmax_valid && s->m5_argmax_tok != excluded_id) return s->m5_argmax_tok;
+    if (!mistral5_read_greedy_logits_or_invalidate(s)) return -1;
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
         return argmax_f32_excluding_unrolled8(
                 s->logits, DS4_N_VOCAB, excluded_id);
@@ -85812,6 +85827,11 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (s->m5_argmax_valid && s->presence_penalty == 0.0f &&
+        !ds4_token_is_stop_for_think_mode(s->engine, s->m5_argmax_tok, think_mode)) {
+        return s->m5_argmax_tok;
+    }
+    if (!mistral5_read_greedy_logits_or_invalidate(s)) return -1;
     const float *logits = session_sampling_logits(s, s->logits, NULL, 0);
     int best = -1;
     float best_logit = DS4_NEG_INF;
@@ -85845,6 +85865,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     if (temperature <= 0.0f && s->presence_penalty == 0.0f && s->m5_argmax_valid) {
         return s->m5_argmax_tok;
     }
+    if (!mistral5_read_greedy_logits_or_invalidate(s)) return -1;
     return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                               DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
@@ -85852,6 +85873,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
     if (!s || !out || k <= 0) return 0;
+    if (!mistral5_read_greedy_logits(s)) return 0;
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;
     for (int i = 0; i < k; i++) {
         out[i].id = -1;
@@ -85889,6 +85911,7 @@ int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
 
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
     if (!s || !out || token < 0 || token >= (int)DS4_N_VOCAB) return 0;
+    if (!mistral5_read_greedy_logits(s)) return 0;
 
     float max_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -85911,6 +85934,7 @@ int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
 
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
     if (!s || !out || cap < (int)DS4_N_VOCAB) return 0;
+    if (!mistral5_read_greedy_logits(s)) return 0;
     memcpy(out, s->logits, (size_t)DS4_N_VOCAB * sizeof(out[0]));
     return (int)DS4_N_VOCAB;
 }
@@ -85918,6 +85942,7 @@ int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
     if (!s || !logits || n != (int)DS4_N_VOCAB) return 1;
     memcpy(s->logits, logits, (size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
+    s->m5_argmax_valid = false;
     return 0;
 }
 
