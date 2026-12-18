@@ -7063,6 +7063,38 @@ static bool sse_headers(int fd, bool enable_cors) {
     return ok;
 }
 
+/* Decoding can hold output back for minutes: a Mistral 5 tool call, for
+ * example, is delivered only once it is complete. Clients close a response
+ * body that stays idle (Node's fetch after 300 seconds by default), so
+ * decoding sends a comment line on a timer, the way prefill does. SSE parsers
+ * ignore lines that start with a colon.
+ *
+ * DS4_SERVER_SSE_KEEPALIVE_SEC sets the interval of these decode comments in
+ * seconds; 0 turns them off. Prefill keeps its own comments either way. */
+#define DS4_SERVER_SSE_KEEPALIVE_DEFAULT_SEC 5.0
+
+static double sse_decode_keepalive_interval(void) {
+    const char *env = getenv("DS4_SERVER_SSE_KEEPALIVE_SEC");
+    if (!env || !env[0]) return DS4_SERVER_SSE_KEEPALIVE_DEFAULT_SEC;
+    /* Plain decimals only. That keeps "nan" and "inf" out without a float
+     * comparison, which -ffast-math is free to drop. */
+    for (const char *p = env; *p; p++) {
+        if ((*p < '0' || *p > '9') && *p != '.') return DS4_SERVER_SSE_KEEPALIVE_DEFAULT_SEC;
+    }
+    char *end = NULL;
+    const double v = strtod(env, &end);
+    if (end == env || *end) return DS4_SERVER_SSE_KEEPALIVE_DEFAULT_SEC;
+    return v;
+}
+
+static bool sse_decode_keepalive(int fd, double interval, double *last, double now) {
+    if (interval <= 0.0 || now - *last < interval) return true;
+    static const char ka[] = ": keepalive\n\n";
+    if (!send_all(fd, ka, sizeof(ka) - 1)) return false;
+    *last = now;
+    return true;
+}
+
 static bool sse_error_event(int fd, const request *r, const char *msg) {
     const char *message = msg && msg[0] ? msg : "internal server error";
     buf b = {0};
@@ -14020,6 +14052,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         rng = ((uint64_t)time(NULL) << 32) ^ (uint64_t)(uintptr_t)j;
     }
     if (!rng) rng = UINT64_C(0x9e3779b97f4a7c15);
+    const double stream_keepalive_sec = sse_decode_keepalive_interval();
+    double stream_keepalive_t = now_sec();
 decode_again:
     ;
     buf text = {0};
@@ -14057,6 +14091,14 @@ decode_again:
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
+        if (j->req.stream &&
+            !sse_decode_keepalive(j->fd, stream_keepalive_sec,
+                                  &stream_keepalive_t, now_sec())) {
+            job_mark_cancelled(j);
+            finish = "error";
+            snprintf(err, sizeof(err), "client stream write failed");
+            break;
+        }
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
@@ -17316,6 +17358,64 @@ static void test_cors_sse_headers(void) {
     free(out);
     close(sv[0]);
     close(sv[1]);
+}
+
+static void test_sse_decode_keepalive(void) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+
+    /* One comment per interval, timed from the last one sent. */
+    double last = 100.0;
+    TEST_ASSERT(sse_decode_keepalive(sv[0], 5.0, &last, 100.0));
+    TEST_ASSERT(sse_decode_keepalive(sv[0], 5.0, &last, 104.9));
+    TEST_ASSERT(last == 100.0);
+    TEST_ASSERT(sse_decode_keepalive(sv[0], 5.0, &last, 105.0));
+    TEST_ASSERT(last == 105.0);
+    TEST_ASSERT(sse_decode_keepalive(sv[0], 5.0, &last, 109.9));
+    TEST_ASSERT(sse_decode_keepalive(sv[0], 5.0, &last, 117.0));
+    TEST_ASSERT(last == 117.0);
+    /* An interval of 0 sends nothing, however much time has passed. */
+    TEST_ASSERT(sse_decode_keepalive(sv[0], 0.0, &last, 900.0));
+    TEST_ASSERT(last == 117.0);
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(!strcmp(out, ": keepalive\n\n: keepalive\n\n"));
+    free(out);
+
+    /* A client that is gone fails the write and leaves the timer alone. The
+     * server ignores SIGPIPE in main; the test binary has to do it here. */
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+    TEST_ASSERT(!sse_decode_keepalive(sv[0], 5.0, &last, 200.0));
+    signal(SIGPIPE, old_sigpipe);
+    TEST_ASSERT(last == 117.0);
+
+    close(sv[0]);
+    close(sv[1]);
+
+    const char *saved = getenv("DS4_SERVER_SSE_KEEPALIVE_SEC");
+    char *saved_copy = saved ? xstrdup(saved) : NULL;
+    unsetenv("DS4_SERVER_SSE_KEEPALIVE_SEC");
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "0", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 0.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "0.25", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 0.25);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "-1", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "5s", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "nan", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "inf", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", "1e3", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", ".", 1);
+    TEST_ASSERT(sse_decode_keepalive_interval() == 5.0);
+    if (saved_copy) setenv("DS4_SERVER_SSE_KEEPALIVE_SEC", saved_copy, 1);
+    else unsetenv("DS4_SERVER_SSE_KEEPALIVE_SEC");
+    free(saved_copy);
 }
 
 static void test_anthropic_live_stream_sends_incremental_blocks(void) {
@@ -23254,6 +23354,7 @@ static void ds4_server_unit_tests_run(void) {
     test_cors_headers_are_opt_in();
     test_cors_preflight_response_is_no_content();
     test_cors_sse_headers();
+    test_sse_decode_keepalive();
     test_anthropic_live_stream_sends_incremental_blocks();
     test_anthropic_stream_reroutes_second_reasoning_pass();
     test_anthropic_usage_reports_cache_details();

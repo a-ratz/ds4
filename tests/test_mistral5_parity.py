@@ -1291,6 +1291,92 @@ def test_tensor_parallel_parity(tmp: str) -> None:
         print(f"[PASS] tensor_parallel_parity ({gpu_flag}, {label}): 2-rank TCP TP == single-GPU ({len(l_out.strip())} bytes)")
 
 
+def test_stream_keepalive(tmp: str) -> None:
+    """While it decodes, ds4-server sends SSE comment lines on a timer, so a
+    client does not time out on a stream whose output is held back. The
+    comments must not change the stream, and an interval of 0 turns them off."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] stream_keepalive (ds4-server not built)")
+        return
+
+    gguf = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+    if not os.path.exists(gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32", "--bias-space", "logit", "--with-dsa"])
+
+    def request_body(interval: str, stream: bool) -> bytes:
+        port = _free_port()
+        env = os.environ.copy()
+        env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+        env["DS4_SERVER_SSE_KEEPALIVE_SEC"] = interval
+        proc = subprocess.Popen(
+            [DS4_SERVER_BIN, "--cpu", "-m", gguf, "--host", "127.0.0.1", "--port", str(port), "--ctx", "512"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+        try:
+            base = f"http://127.0.0.1:{port}"
+            ready = False
+            for _ in range(100):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{proc.stderr.read()}")
+                try:
+                    _http_json(f"{base}/v1/models")
+                    ready = True
+                    break
+                except Exception:
+                    time.sleep(0.1)
+            assert ready, "ds4-server did not become ready"
+            req = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "mistral-5-mini-chat",
+                    "messages": [{"role": "user", "content": "Hello Mistral"}],
+                    "think": False,
+                    "temperature": 0.0,
+                    "max_tokens": 300,
+                    "ignore_eos": True,
+                    "stream": stream,
+                }).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read()
+        finally:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+
+    def stream_blocks(interval: str) -> list[bytes]:
+        return [b for b in request_body(interval, True).split(b"\n\n") if b.strip()]
+
+    def split(blocks: list[bytes]) -> tuple[list[bytes], list[bytes]]:
+        comments = [b for b in blocks if b.startswith(b":")]
+        # The request ID and the timestamp differ between any two requests.
+        events = [re.sub(rb'"(id|created)":("[^"]*"|\d+)', b"", b) for b in blocks if not b.startswith(b":")]
+        return comments, events
+
+    blocks = stream_blocks("0.001")
+    comments, events = split(blocks)
+    quiet_comments, quiet_events = split(stream_blocks("0"))
+
+    assert comments, "no keepalive comment in a stream that decoded 300 tokens with a 1 ms interval"
+    assert set(comments) == {b": keepalive"}, f"unexpected comment lines: {set(comments)!r}"
+    assert not quiet_comments, f"DS4_SERVER_SSE_KEEPALIVE_SEC=0 still sent {len(quiet_comments)} comments"
+    assert all(b.startswith(b"data: ") for b in events), "a stream block is neither a comment nor a data event"
+    assert blocks[-1] == b"data: [DONE]", f"stream did not end with [DONE]: {blocks[-1][:80]!r}"
+    assert len(events) > 100, f"only {len(events)} events for 300 tokens"
+    assert events == quiet_events, "keepalive comments changed the events of the stream"
+
+    # A response that is not a stream is one JSON body. A comment would land
+    # in front of its status line.
+    body = request_body("0.001", False)
+    assert b": keepalive" not in body, "keepalive comment in a non-stream response"
+    usage = json.loads(body.decode("utf-8", "replace"))["usage"]
+    assert usage["completion_tokens"] == 300, f"non-stream response: {usage!r}"
+    print(f"[PASS] stream_keepalive: {len(comments)} comments between {len(events)} events, "
+          "events identical with comments off, non-stream response untouched")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ds4_m5_test_") as tmp:
         seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
@@ -1310,6 +1396,7 @@ def main() -> None:
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
+        test_stream_keepalive(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")
 
 
